@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 from aiohttp.test_utils import TestClient,TestServer
 from transcripts import Archive
-from server import Call,create_app
+from server import Call,create_app,archive_options,session_payload
 from quiz import Quiz
 
 def delta(role='input',key='e1',start=101):
@@ -58,3 +58,31 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             await c.decide('d2',{'answers':[{'type':'choice','name':c.quiz.decision_name,'choice':'withdraw_archive','confidence':.99}]})
             self.assertFalse(c.recorded)
             self.assertIsNone(app['archive'].detail(c.sid))
+
+class PriorConsentTests(unittest.TestCase):
+    def test_validation(self):
+        for data in ({'prior_transcript_consent':True},{'archive_transcript':True,'prior_transcript_consent':True},{'prior_transcript_consent':'true'},{'consent_reference':'unrelated'}):
+            with self.assertRaises(ValueError): archive_options(data)
+        self.assertEqual(archive_options({'archive_transcript':True,'prior_transcript_consent':True,'consent_reference':'evidence-1'}),(True,True,'evidence-1'))
+        self.assertEqual(archive_options({}),(False,False,''))
+    def test_classifier_and_payload(self):
+        q=Quiz(archive=True,prior_consent=True)
+        self.assertIn('withdraw_archive',[c['value'] for c in q.classifier()['choices']])
+        self.assertNotIn('jak se soutěží, tak',q.classifier()['instructions'])
+        p=session_payload(dict(model='gpt-live-1',voice='marin'),{'type':'sip'},q)
+        self.assertIn('Nežádej znovu',p['session']['instructions'])
+        self.assertIn('pouze souhlas se soutěží',p['session']['input'][0]['content'][0]['text'])
+        q.advance('withdraw_archive')
+        self.assertEqual(q.reason,'archive_withdrawn')
+    def test_archive_from_zero(self):
+        a=Archive(':memory:')
+        with self.assertRaises(ValueError):
+            a.begin('bad','webrtc',None,'model','2026-01-01',0,'connected',consent_source='prior_operator_attestation')
+        a.begin('live','webrtc',None,'model','2026-01-01',0,'connected',consent_source='prior_operator_attestation',consent_reference='evidence-1',attested_at='2026-01-01T10:00:00+00:00')
+        a.add('live',delta(start=0))
+        result=a.detail('live')
+        self.assertEqual(result['call']['consent_source'],'prior_operator_attestation')
+        self.assertEqual(result['call']['consent_reference'],'evidence-1')
+        self.assertEqual(len(result['fragments']),1)
+        self.assertTrue(a.delete('live',withdraw=True))
+        a.close()

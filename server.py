@@ -116,7 +116,7 @@ class Call:
                         probabilities[v]=p
                 self.quiz.last_decision=dict(choice=accepted,confidence=confidence if valid else None,probabilities=probabilities)
                 emit('decision.classified',session_id=self.sid,delegation_id=d,stage=self.quiz.stage,classification=accepted,confidence=confidence if valid else None,probabilities=probabilities)
-                if self.quiz.archive and self.quiz.stage=='consent' and accepted=='yes' and not self.recorded:
+                if self.quiz.archive and not self.quiz.prior_consent and self.quiz.stage=='consent' and accepted=='yes' and not self.recorded:
                     self.app['archive'].begin(self.sid,self.mode,self.phone,self.app['cfg']['model'],self.started_at,meta[1],self.status)
                     self.recorded=True
                     emit('archive.consent_confirmed',session_id=self.sid)
@@ -211,7 +211,11 @@ def session_payload(cfg, t, quiz=None):
     session=dict(model=cfg['model'],instructions=PROMPT,audio={'output':{'voice':cfg['voice']}},
         delegation=quiz.delegation(cfg.get('decision_model','gpt-6-luna')),
         input=[{'type':'message','role':'developer','content':[{'type':'input_text','text':greeting}]}])
-    if quiz.archive:
+    if quiz.prior_consent:
+        days=cfg.get('transcript_retention_days',30)
+        session['instructions'] += f' Operátor před hovorem potvrdil dříve získaný informovaný souhlas účastníka s uložením textového přepisu obou stran na {days} dní pro prohlížení operátorem, bez zvukové nahrávky. Na začátku stručně připomeň, že se přepis ukládá. Nežádej znovu o souhlas s přepisem, vyžádej pouze souhlas se soutěží. Jakoukoli žádost o zastavení přepisu, odvolání souhlasu nebo informaci, že souhlas nebyl udělen, okamžitě deleguj; respektuj odmítnutí.'
+        session['input'][0]['content'][0]['text']='Pozdrav, představ se jako AI, stručně připomeň ukládání textového přepisu a vyžádej pouze souhlas se soutěží.'
+    elif quiz.archive:
         days=cfg.get('transcript_retention_days',30)
         session['instructions'] += f' Před soutěží vysvětli, že pro prohlížení operátorem se po výslovném souhlasu ukládá textový přepis obou stran na {days} dní, bez zvukové nahrávky. Vyžádej výslovný souhlas se soutěží i uložením přepisu. Při odmítnutí nebo odvolání souhlasu deleguj a ukonči hovor. Nezačínej soutěž bez obou souhlasů.'
         session['input'][0]['content'][0]['text']='Pozdrav, představ se jako AI, vysvětli ukládání textového přepisu a vyžádej oba výslovné souhlasy.'
@@ -314,10 +318,24 @@ async def webhook(req):
     # Inbound is intentionally suspended in this version. No call acceptance.
     emit('webhook.disabled','WARNING')
     raise web.HTTPNotFound()
+def archive_options(data):
+    archive=data.get('archive_transcript',False)
+    prior=data.get('prior_transcript_consent',False)
+    ref=data.get('consent_reference','')
+    if type(archive) is not bool or type(prior) is not bool or not isinstance(ref,str):
+        raise ValueError('Invalid transcript consent fields')
+    ref=ref.strip()
+    if prior and (not archive or not ref or len(ref)>200 or any(ord(c)<32 for c in ref)):
+        raise ValueError('Prior informed consent requires archive opt-in and a reference (1–200 characters)')
+    if not prior and ref: raise ValueError('Consent reference requires prior consent')
+    return archive,prior,ref
+
 async def start(req):
     try:
         data=await req.json()
         if not isinstance(data,dict): raise ValueError('JSON object required')
+        archive,prior,consent_ref=archive_options(data)
+        attested_at=now() if prior else None
         t=transport(data,req.app['cfg'])
     except (ValueError,TypeError) as exc:
         emit('session.invalid_request','WARNING',reason=clean(str(exc),req.app['cfg']))
@@ -327,7 +345,7 @@ async def start(req):
             emit('session.busy','WARNING',mode=t['type'])
             raise web.HTTPConflict(text='An active call already exists; stop it first')
         req.app['calls'].clear()
-        http=req.app['http']; cfg=req.app['cfg']; call=None; quiz=Quiz(archive=data.get('archive_transcript') is True)
+        http=req.app['http']; cfg=req.app['cfg']; call=None; quiz=Quiz(archive=archive,prior_consent=prior)
         try:
             emit('openai.http.request',operation='create_session',api_url=req.app['api_url'],mode=t['type'],model=cfg['model'])
             async with http.post(req.app['api_url'],headers=req.app['auth'],allow_redirects=False,json=session_payload(cfg,t,quiz)) as r:
@@ -336,6 +354,11 @@ async def start(req):
                 body=await r.json()
             sid=body['session']['id']; call=Call(sid,t['type'],req.app,quiz,phone=t.get('destination'))
             token=secrets.token_urlsafe(24); req.app['calls'][token]=call
+            if prior:
+                req.app['archive'].begin(sid,call.mode,call.phone,cfg['model'],call.started_at,0,call.status,
+                    consent_source='prior_operator_attestation',consent_reference=consent_ref,attested_at=attested_at)
+                call.recorded=True
+                emit('archive.prior_consent_attested',session_id=sid)
             emit('sideband.attach',session_id=sid)
             call.ws=await http.ws_connect(f"{req.app['ws_url']}/{sid}/attach",headers=req.app['auth'],heartbeat=20,max_msg_size=4*1024*1024)
             call.task=asyncio.create_task(call.reader())
@@ -371,6 +394,17 @@ async def transcript(req):
     result=req.app['archive'].detail(req.match_info['sid'],pagination(req,'after'))
     if result is None: raise web.HTTPNotFound()
     return web.json_response(result)
+async def withdraw_transcript(req):
+    async with req.app['start_lock']:
+        c=get_call(req)
+        async with c.lock:
+            if c.recorded:
+                c.recorded=False
+                req.app['archive'].delete(c.sid,withdraw=True)
+                emit('archive.operator_withdrawal',session_id=c.sid)
+            c.quiz.finish('archive_withdrawn','')
+        await c.close()
+        return web.json_response(c.state())
 async def delete_transcript(req):
     sid=req.match_info['sid']
     if any(c.sid==sid and not c.ended for c in req.app['calls'].values()):
@@ -419,7 +453,7 @@ def create_app(cfg):
     app['cfg']=cfg; app['auth']={'Authorization':'Bearer '+cfg['openai_api_key']}
     app.cleanup_ctx.append(lifecycle)
     app.add_routes([web.get('/',index),web.get('/healthz',health),web.get('/config',config),
-        web.post('/webhooks/openai',webhook),web.post('/session',start),web.get('/active',active),web.get('/state/{token}',status),web.post('/stop/{token}',stop),web.get('/history',history),web.get('/history/{sid}',transcript),web.post('/history/{sid}/delete',delete_transcript)])
+        web.post('/webhooks/openai',webhook),web.post('/session',start),web.get('/active',active),web.get('/state/{token}',status),web.post('/stop/{token}',stop),web.get('/history',history),web.get('/history/{sid}',transcript),web.post('/history/{sid}/delete',delete_transcript),web.post('/withdraw/{token}',withdraw_transcript)])
     return app
 if __name__=='__main__':
     configure()

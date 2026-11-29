@@ -254,3 +254,7 @@ voicebot-poc:
 ```
 
 Lze použít existingClaim. persistence.enabled=false používá dočasný emptyDir. Bez provisioneru nebo claimu zůstane pod Pending. Zachovejte jednu repliku. PVC má anotaci keep, ochranu při GitOps prune a odstranění namespace ověřte samostatně.
+
+### Předem získaný souhlas
+
+Při každém hovoru lze zvolit archivaci a samostatně potvrdit, že účastník již udělil informovaný, stále platný souhlas s uložením textového přepisu tohoto hovoru. Vyplňte referenci na souhlas (datum a způsob nebo ID evidence; nevkládejte kopii citlivých údajů). Nejde o získání souhlasu za účastníka, ale o potvrzení již získaného souhlasu operátorem. Backend ukládá od offsetu 0, eviduje zdroj souhlasu, referenci a UTC čas potvrzení operátorem. Moderátor připomene archivaci, znovu žádá jen o účast v soutěži. Bez potvrzení platí původní režim souhlasu v hovoru. Potvrzení se nepřenáší na další hovor. Operátor může kdykoli zastavit hovor a odstranit přepis tlačítkem Odvolat souhlas a smazat přepis; automatická detekce odvolání přes Decisions zůstává best effort. Historie stávajících hovorů se migruje bez ztráty dat.\n

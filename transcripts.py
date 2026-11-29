@@ -40,14 +40,22 @@ class Archive:
         CREATE INDEX IF NOT EXISTS calls_by_date ON calls(started_at DESC,id);
         """)
         with self.db:
+            columns={r['name'] for r in self.db.execute('PRAGMA table_info(calls)')}
+            if 'consent_source' not in columns:
+                self.db.execute("ALTER TABLE calls ADD COLUMN consent_source TEXT NOT NULL DEFAULT 'in_call'")
+            if 'consent_reference' not in columns:
+                self.db.execute('ALTER TABLE calls ADD COLUMN consent_reference TEXT')
             self.db.execute("UPDATE calls SET status='interrupted',ended_at=?,warning='Restart backendu: přepis může být neúplný.' WHERE ended_at IS NULL",(now(),))
         self.prune()
     def close(self):
         self.db.close()
-    def begin(self,sid,mode,phone,model,started_at,offset,status):
+    def begin(self,sid,mode,phone,model,started_at,offset,status,*,consent_source='in_call',consent_reference=None,attested_at=None):
+        if consent_source not in ('in_call','prior_operator_attestation'): raise ValueError('Invalid consent source')
+        if consent_source=='prior_operator_attestation' and (not consent_reference or not attested_at or offset!=0):
+            raise ValueError('Prior consent attestation and reference required')
         with self.db:
-            self.db.execute('INSERT INTO calls(id,mode,phone,model,started_at,consent_at,consent_offset,status) VALUES(?,?,?,?,?,?,?,?)',
-                            (sid,mode,phone,model,started_at,now(),offset,status))
+            self.db.execute('INSERT INTO calls(id,mode,phone,model,started_at,consent_at,consent_offset,status,consent_source,consent_reference) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                            (sid,mode,phone,model,started_at,attested_at or now(),offset,status,consent_source,consent_reference))
     def add(self,sid,event):
         role=ROLES.get(event.get('type'))
         key=event.get('event_id'); text=event.get('delta')

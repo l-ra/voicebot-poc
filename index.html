@@ -8,7 +8,7 @@
 <section><label>Token operátora <input id="auth" type="password" autocomplete="off"></label><button id="login">Připojit konzoli</button> <button id="logout" disabled>Odhlásit</button><span id="model"></span></section>
 <nav class="tabs"><button id="tabCurrent">Aktuální hovor</button><button id="tabHistory" disabled>Historie přepisů</button></nav><div id="currentPane"><section><label>Transport <select id="mode"><option value="webrtc">WebRTC — mikrofon</option><option value="sip" disabled>SIP — telefon</option></select></label>
 <div id="phone" hidden><label>České telefonní číslo <input id="destination" type="tel" placeholder="+420…" autocomplete="off"></label><label><input id="consent" type="checkbox"> Mám souhlas volaného s hovorem.</label></div>
-<label><input id="archiveOptIn" type="checkbox"> Uložit přepis po výslovném souhlasu účastníka</label><button id="start" disabled>Zahájit</button> <button id="stop" disabled>Zavěsit</button>
+<label><input id="archiveOptIn" type="checkbox"> Uložit přepis se souhlasem účastníka</label><div id="priorConsentPane" hidden><label><input id="priorConsent" type="checkbox"> Účastník už před hovorem udělil informovaný souhlas s ukládáním přepisu tohoto hovoru. Souhlas je stále platný.</label><label>Reference na souhlas (např. datum a způsob nebo ID záznamu) <input id="consentReference" type="text" maxlength="200" autocomplete="off"></label><small>Potvrzením se přepis ukládá od začátku hovoru; moderátor jeho ukládání připomene, ale nebude znovu vyžadovat souhlas s přepisem.</small></div><button id="start" disabled>Zahájit</button> <button id="stop" disabled>Zavěsit</button> <button id="withdraw" disabled>Odvolat souhlas a smazat přepis</button>
 <p id="inbound" role="status"></p><p id="status" role="status">Nepřihlášeno</p><p id="error" role="alert"></p>
 <audio id="audio" autoplay controls hidden></audio></section>
 <section><h2>Stav backendu</h2><p id="stage">—</p><p id="question"></p><p id="decision"></p><pre id="log"></pre><pre id="usage"></pre></section>
@@ -23,7 +23,7 @@ let auth='', token=null, pc=null, mic=null, dc=null, timer=null, ready=false, bu
 const terminal=new Set(['closed','failed']);
 let liveSid=null,liveEpoch=0,liveLoading=false,historyEpoch=0,detailEpoch=0,historyOffset=0,detailSid=null;
 fetch('/healthz',{cache:'no-store'}).then(r=>r.json()).then(c=>{$('version').textContent=c.version||'local'}).catch(()=>{$('version').textContent='unknown'});
-function buttons(){ $('start').disabled=!ready||busy||!!token; $('stop').disabled=busy||!token; $('login').disabled=busy||!!token; $('mode').disabled=busy||!!token; $('logout').disabled=busy||!!token||!ready; $('tabHistory').disabled=!ready; $('archiveOptIn').disabled=busy||!!token; }
+function buttons(){ $('start').disabled=!ready||busy||!!token; $('stop').disabled=busy||!token; $('login').disabled=busy||!!token; $('mode').disabled=busy||!!token; $('logout').disabled=busy||!!token||!ready; $('tabHistory').disabled=!ready; $('archiveOptIn').disabled=busy||!!token; $('priorConsent').disabled=busy||!!token; $('consentReference').disabled=busy||!!token||!$('priorConsent').checked; $('withdraw').disabled=busy||!token; }
 async function req(path,body,method='GET'){
  const headers={Authorization:'Bearer '+auth};
  if(body!==undefined)headers['Content-Type']='application/json';
@@ -109,7 +109,7 @@ async function loadDetail(sid){
   const result=await fetchTranscript(sid,()=>ready&&epoch===detailEpoch);
   if(!result)return;
   $('detailTitle').textContent=(result.call.phone||'WebRTC / bez čísla')+' · '+dateTime(result.call.started_at);
-  $('detailWarning').textContent=(result.call.warning||'')+(!result.call.ended_at?' Hovor ještě probíhá.':'');
+  $('detailWarning').textContent=(result.call.warning||'')+(!result.call.ended_at?' Hovor ještě probíhá.':'')+' · Souhlas: '+(result.call.consent_source==='prior_operator_attestation'?'předem potvrzen operátorem ('+dateTime(result.call.consent_at)+', reference: '+result.call.consent_reference+')':'v hovoru ('+dateTime(result.call.consent_at)+')');
   $('deleteTranscript').disabled=!result.call.ended_at;
   renderTranscript($('historyTranscript'),result.fragments);
  }catch(e){if(epoch===detailEpoch&&ready)$('historyError').textContent=e.message}
@@ -164,6 +164,14 @@ function ice(p){return new Promise((ok,fail)=>{
  const timeout=setTimeout(()=>{p.removeEventListener('icegatheringstatechange',f);fail(Error('ICE timeout'))},10000);
  p.addEventListener('icegatheringstatechange',f);
 })}
+function syncConsent(){
+ $('priorConsentPane').hidden=!$('archiveOptIn').checked;
+ if(!$('archiveOptIn').checked){$('priorConsent').checked=false;$('consentReference').value=''}
+ if(!$('priorConsent').checked)$('consentReference').value='';
+ buttons();
+}
+$('archiveOptIn').onchange=syncConsent;
+$('priorConsent').onchange=syncConsent;
 $('mode').onchange=()=>{$('phone').hidden=$('mode').value!=='sip'};
 async function login(saved){
  auth=saved||$('auth').value;busy=true;buttons();$('error').textContent='';
@@ -179,7 +187,8 @@ try{const saved=localStorage.getItem('voicebot.operatorToken');if(saved)login(sa
 $('start').onclick=async()=>{
  busy=true;buttons();$('error').textContent='';$('log').textContent='';$('usage').textContent='';$('status').textContent='Připojuji…';
  try{
- const mode=$('mode').value;let data={mode,archive_transcript:$('archiveOptIn').checked};
+ const mode=$('mode').value;let data={mode,archive_transcript:$('archiveOptIn').checked,prior_transcript_consent:$('archiveOptIn').checked&&$('priorConsent').checked};
+ if(data.prior_transcript_consent){data.consent_reference=$('consentReference').value.trim();if(!data.consent_reference)throw Error('Zadejte referenci na předem získaný souhlas.')}
  clearTranscripts();
  if(mode==='sip'){
   if(!$('consent').checked)throw Error('Potvrďte souhlas volaného');
@@ -192,6 +201,7 @@ $('start').onclick=async()=>{
   await pc.setLocalDescription(await pc.createOffer());await ice(pc);data.sdp=pc.localDescription.sdp;
  }
  const r=await req('/session',data,'POST');token=r.token;owned=true;
+ $('priorConsent').checked=false;$('consentReference').value='';syncConsent();
  if(mode==='webrtc')await pc.setRemoteDescription({type:'answer',sdp:r.sdp});
  poll();
  }catch(e){
@@ -199,6 +209,12 @@ $('start').onclick=async()=>{
  if(token){try{render(await req('/stop/'+encodeURIComponent(token),{},'POST'))}catch{}if(token)poll()}
  else {try{const a=await req('/active');const c=a.calls.find(x=>!terminal.has(x.connection));if(c){token=c.token;render(c);poll()}}catch{}}
  }finally{busy=false;buttons()}
+};
+$('withdraw').onclick=async()=>{
+ if(!token||!confirm('Ukončit hovor a smazat uložený přepis?'))return;
+ busy=true;buttons();mediaOff();
+ try{if(token)render(await req('/withdraw/'+encodeURIComponent(token),{},'POST'))}catch(e){$('error').textContent=e.message}
+ finally{busy=false;buttons()}
 };
 $('stop').onclick=async()=>{busy=true;buttons();mediaOff();try{if(token)render(await req('/stop/'+encodeURIComponent(token),{},'POST'))}catch(e){$('error').textContent=e.message}finally{busy=false;buttons()}};
 window.addEventListener('pagehide',()=>{if(token&&owned)fetch('/stop/'+encodeURIComponent(token),{method:'POST',headers:{Authorization:'Bearer '+auth},keepalive:true}).catch(()=>{});mediaOff()});
