@@ -10,7 +10,7 @@ Nastavte openai_region na global/us/eu podle projektu. Vyžaduje funkční Live 
 
 ## Soutěž
 
-Souhlas → dobrovolné jméno (backend ho neukládá) → tři náhodné otázky → jedna nápověda na otázku → po neúspěchu s nápovědou konec. Po výhře smyšlená absurdní cena a rozhodnutí o jejím přijetí. Nativní Decisions dostává přepis automaticky; backend přijímá jen klasifikace. Každý krok má jedinečný název klasifikátoru, koreluje se delegace, zamítají se zastaralé výsledky a čeká se na session.updated před commentary. Při chybě aktualizace se hra bezpečně ukončí. Pravděpodobnost není zárukou správnosti. Jméno může zůstat v kontextu OpenAI; backend neukládá přepis ani audio.
+Souhlas → dobrovolné jméno (backend ho neukládá) → tři náhodné otázky → jedna nápověda na otázku → po neúspěchu s nápovědou konec. Po výhře smyšlená absurdní cena a rozhodnutí o jejím přijetí. Nativní Decisions dostává přepis automaticky; backend přijímá jen klasifikace. Každý krok má jedinečný název klasifikátoru, koreluje se delegace, zamítají se zastaralé výsledky a čeká se na session.updated před commentary. Při chybě aktualizace se hra bezpečně ukončí. Pravděpodobnost není zárukou správnosti. Jméno se neextrahuje do samostatného pole. V dobrovolném archivu může být obsaženo v přepisu. Audio se neukládá.
 
 Konzole ukládá operator_token do localStorage po úspěšné autentizaci; odhlášení ho smaže. Používejte HTTPS, důvěryhodný origin a vlastní prohlížeč. Token je dostupný JS stejného originu. API klíč a SIP heslo se neposílají prohlížeči.
 
@@ -234,4 +234,23 @@ GitHub standardně vytváří GHCR balíčky jako private i u public repozitář
 
 ## Omezení
 
-PoC: stav v paměti, bez nahrávek a bez trvalého logu. Konzole nezobrazuje surový přepis. Klasifikace Decisions může vyžadovat zopakování odpovědi. Automatický hangup po rozloučení používá časovou rezervu, nikoliv potvrzení přehrání. Při pádu procesu není možné garantovat ukončení vzdáleného hovoru; nastavte limity i u SIP operátora. Živý hovor vyžaduje skutečné credentials a kompatibilní SIP trunk. Automatické testy nenahrazují end-to-end ověření.
+PoC: soutěžní stav v paměti; dobrovolný archiv přepisů v SQLite, bez nahrávek. Klasifikace Decisions může vyžadovat zopakování odpovědi. Automatický hangup po rozloučení používá časovou rezervu, nikoliv potvrzení přehrání. Při pádu procesu není možné garantovat ukončení vzdáleného hovoru; nastavte limity i u SIP operátora. Živý hovor vyžaduje skutečné credentials a kompatibilní SIP trunk. Automatické testy nenahrazují end-to-end ověření.
+
+## Dobrovolný archiv přepisů
+
+V konzoli zaškrtněte možnost uložení přepisu před zahájením hovoru. Moderátor vysvětlí účel a dobu uchování a vyžádá výslovný souhlas účastníka. Do archivu se zapisuje až po potvrzení souhlasu pomocí Decisions; začátek před souhlasem se neukládá. Při rozpoznaném odvolání souhlasu se archiv dané relace smaže a hovor ukončí. Bez souhlasu s přepisem lze vést soutěž s vypnutou archivací. Klasifikace souhlasu a odvolání není neomylná: provozovatel musí zajistit informování a skutečný souhlas účastníka a respektovat jeho odvolání.
+
+Sideband session.input_transcript.delta a session.output_transcript.delta se ukládají do SQLite s ID události, mluvčím, start_ms/end_ms relativně k začátku relace a UTC časem přijetí. Záznam obsahuje začátek relace, čas souhlasu, stav, model, transport a cílové číslo (SIP). WebRTC číslo nemá. Konzole nabízí živý přepis, historii s filtrem čísla, detail a mazání ukončených hovorů. Přístup chrání operator token; obsah se nezapisuje do stdout. Data se neukládají do Gitu. Přepisy mohou být neúplné kvůli zpoždění sidebandu nebo odpojení; výstupní přepis není potvrzení skutečného přehrání audia. Starší hovory nelze obnovit.
+
+Výchozí retence 30 dní (transcript_retention_days, rozsah 1–3650). Mazání probíhá při startu a každou hodinu; neodstraňuje existující zálohy. Chraňte přístup k přepisům, storage, zálohám, použijte HTTPS a odpovídající šifrování. Lokální cesta data/transcripts.sqlite3, kontejner /data/transcripts.sqlite3, přepisuje se proměnnou VOICEBOT_TRANSCRIPT_DB. Docker volume: -v voicebot-transcripts:/data. Helm vytváří 1Gi RWO PVC, výchozí StorageClass; storage musí podporovat SQLite WAL na lokálním filesystemu. Například:
+
+```yaml
+voicebot-poc:
+  persistence:
+    enabled: true
+    storageClass: longhorn
+    size: 1Gi
+    existingClaim: ""
+```
+
+Lze použít existingClaim. persistence.enabled=false používá dočasný emptyDir. Bez provisioneru nebo claimu zůstane pod Pending. Zachovejte jednu repliku. PVC má anotaci keep, ochranu při GitOps prune a odstranění namespace ověřte samostatně.

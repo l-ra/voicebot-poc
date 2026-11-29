@@ -8,3 +8,8 @@ config.*.json
 __pycache__/
 *.pyc
 *.tgz
+
+/data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm

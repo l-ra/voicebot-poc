@@ -36,8 +36,10 @@ spec:
         - name: voicebot
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy | default (ternary "Always" "IfNotPresent" (eq (.Values.image.tag | default .Chart.AppVersion) "dev")) }}
-          {{- if .Values.ingress.enabled }}
           env:
+            - name: VOICEBOT_TRANSCRIPT_DB
+              value: /data/transcripts.sqlite3
+          {{- if .Values.ingress.enabled }}
             - name: VOICEBOT_PUBLIC_ORIGIN
               value: {{ printf "%s://%s" (ternary "https" "http" .Values.ingress.tls.enabled) (include "voicebot.ingressHostname" .) | quote }}
           {{- end }}
@@ -60,10 +62,19 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            - name: transcripts
+              mountPath: /data
             - name: config
               mountPath: /run/voicebot
               readOnly: true
       volumes:
+        - name: transcripts
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (printf "%s-voicebot-transcripts" .Release.Name) | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: config
           secret:
             secretName: {{ required "existingSecret is required" .Values.existingSecret | quote }}

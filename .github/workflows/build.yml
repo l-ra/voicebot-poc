@@ -18,11 +18,18 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m unittest -v
       - run: python -m unittest discover -s ci -v
-      - run: python -m compileall -q server.py settings.py quiz.py
+      - run: python -m compileall -q server.py settings.py quiz.py transcripts.py
       - run: python -c "from pathlib import Path; s=Path('index.html').read_text(); Path('/tmp/voicebot.js').write_text(s.split('<script>')[1].split('</script>')[0])"
       - run: node --check /tmp/voicebot.js
       - uses: azure/setup-helm@v4
       - run: helm lint helm/voicebot-poc && helm template voicebot helm/voicebot-poc > /tmp/voicebot.yaml
+      - name: Validate archive volume
+        run: |
+          grep -F 'kind: PersistentVolumeClaim' /tmp/voicebot.yaml
+          grep -F 'claimName: "voicebot-voicebot-transcripts"' /tmp/voicebot.yaml
+          helm template voicebot helm/voicebot-poc --set persistence.enabled=false > /tmp/ephemeral.yaml
+          grep -F 'emptyDir: {}' /tmp/ephemeral.yaml
+          ! grep -F 'kind: PersistentVolumeClaim' /tmp/ephemeral.yaml
       - name: Validate ingress and origin rendering
         run: |
           helm template voicebot helm/voicebot-poc --set ingress.enabled=true --set ingress.hostname=voicebot.example.org --set ingress.className=nginx > /tmp/ingress.yaml

@@ -1,26 +1,29 @@
 <!doctype html>
 <html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voicebot PoC</title>
 <style>
-:root{color-scheme:light dark;font:16px system-ui}body{max-width:760px;margin:2rem auto;padding:0 1rem}section{border:1px solid #8886;border-radius:12px;padding:1rem;margin:1rem 0}label{display:block;margin:.5rem 0}input,button,select{font:inherit;padding:.5rem;border-radius:6px;border:1px solid #888}input{max-width:90%}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}#error{color:#d55}small{opacity:.8}audio{width:100%}
+:root{color-scheme:light dark;font:16px system-ui}body{max-width:760px;margin:2rem auto;padding:0 1rem}section{border:1px solid #8886;border-radius:12px;padding:1rem;margin:1rem 0}label{display:block;margin:.5rem 0}input,button,select{font:inherit;padding:.5rem;border-radius:6px;border:1px solid #888}input{max-width:90%}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere}#error{color:#d55}small{opacity:.8}audio{width:100%}.tabs{display:flex;gap:.5rem}.transcript{max-height:55vh;overflow:auto;display:flex;flex-direction:column;gap:.5rem}.speech{padding:.6rem;border:1px solid #8885;border-radius:10px;max-width:90%;white-space:pre-wrap;overflow-wrap:anywhere}.speech.assistant{align-self:flex-end;background:#4488cc16}.speech.user{align-self:flex-start;background:#8881}.speech small{display:block}.history-row{display:block;text-align:left;width:100%;margin:.3rem 0}
 </style></head><body>
 <h1>Hlasová soutěž <small id="version">…</small></h1>
 <p>Hlasová vědomostní soutěž. Volejte pouze lidem, kteří s hovorem souhlasili.</p>
 <section><label>Token operátora <input id="auth" type="password" autocomplete="off"></label><button id="login">Připojit konzoli</button> <button id="logout" disabled>Odhlásit</button><span id="model"></span></section>
-<section><label>Transport <select id="mode"><option value="webrtc">WebRTC — mikrofon</option><option value="sip" disabled>SIP — telefon</option></select></label>
+<nav class="tabs"><button id="tabCurrent">Aktuální hovor</button><button id="tabHistory" disabled>Historie přepisů</button></nav><div id="currentPane"><section><label>Transport <select id="mode"><option value="webrtc">WebRTC — mikrofon</option><option value="sip" disabled>SIP — telefon</option></select></label>
 <div id="phone" hidden><label>České telefonní číslo <input id="destination" type="tel" placeholder="+420…" autocomplete="off"></label><label><input id="consent" type="checkbox"> Mám souhlas volaného s hovorem.</label></div>
-<button id="start" disabled>Zahájit</button> <button id="stop" disabled>Zavěsit</button>
+<label><input id="archiveOptIn" type="checkbox"> Uložit přepis po výslovném souhlasu účastníka</label><button id="start" disabled>Zahájit</button> <button id="stop" disabled>Zavěsit</button>
 <p id="inbound" role="status"></p><p id="status" role="status">Nepřihlášeno</p><p id="error" role="alert"></p>
 <audio id="audio" autoplay controls hidden></audio></section>
 <section><h2>Stav backendu</h2><p id="stage">—</p><p id="question"></p><p id="decision"></p><pre id="log"></pre><pre id="usage"></pre></section>
-<p><small>Audio vede přímo do OpenAI. SIP hovor nelze poslouchat z této konzole. API a telefonní služby jsou placené. Stav se uchovává pouze v paměti.</small></p>
+<section><h2>Živý přepis</h2><p id="liveMeta">—</p><div id="liveTranscript" class="transcript"></div></section></div>
+<div id="historyPane" hidden><section><h2>Historie hovorů</h2><label>Telefonní číslo nebo jeho část <input id="phoneFilter" type="search"></label><button id="searchHistory">Vyhledat</button> <button id="newer" disabled>Předchozí</button> <button id="older" disabled>Další</button><p id="historyError" role="alert"></p><div id="historyList"></div></section><section id="detailPane" hidden><h2 id="detailTitle"></h2><p id="detailWarning"></p><button id="deleteTranscript" disabled>Smazat přepis</button><div id="historyTranscript" class="transcript"></div></section></div>
+<p><small>Textový přepis je archivován až po výslovném souhlasu. Audio se neukládá. Časové značky jsou relativní k hlasové relaci.</small></p>
 <script>
 'use strict';
 const $=id=>document.getElementById(id);
 let owned=false, idleTimer=null;
 let auth='', token=null, pc=null, mic=null, dc=null, timer=null, ready=false, busy=false;
 const terminal=new Set(['closed','failed']);
+let liveSid=null,liveEpoch=0,liveLoading=false,historyEpoch=0,detailEpoch=0,historyOffset=0,detailSid=null;
 fetch('/healthz',{cache:'no-store'}).then(r=>r.json()).then(c=>{$('version').textContent=c.version||'local'}).catch(()=>{$('version').textContent='unknown'});
-function buttons(){ $('start').disabled=!ready||busy||!!token; $('stop').disabled=busy||!token; $('login').disabled=busy||!!token; $('mode').disabled=busy||!!token; $('logout').disabled=busy||!!token||!ready; }
+function buttons(){ $('start').disabled=!ready||busy||!!token; $('stop').disabled=busy||!token; $('login').disabled=busy||!!token; $('mode').disabled=busy||!!token; $('logout').disabled=busy||!!token||!ready; $('tabHistory').disabled=!ready; $('archiveOptIn').disabled=busy||!!token; }
 async function req(path,body,method='GET'){
  const headers={Authorization:'Bearer '+auth};
  if(body!==undefined)headers['Content-Type']='application/json';
@@ -29,7 +32,110 @@ async function req(path,body,method='GET'){
 }
 function mediaOff(){if(mic)mic.getTracks().forEach(t=>t.stop());if(dc)dc.close();if(pc)pc.close();mic=pc=dc=null;$('audio').srcObject=null;$('audio').hidden=true}
 function release(){clearTimeout(timer);token=null;owned=false;mediaOff();buttons()}
+function clock(ms){
+ const sec=Math.floor(ms/1000);return String(Math.floor(sec/60)).padStart(2,'0')+':'+String(sec%60).padStart(2,'0')+'.'+String(ms%1000).padStart(3,'0');
+}
+function dateTime(v){return v?new Date(v).toLocaleString('cs-CZ'):'—'}
+function renderTranscript(target,fragments){
+ const groups=[];
+ for(const f of fragments){
+  const g=groups[groups.length-1];
+  if(g&&g.speaker===f.speaker&&f.start_ms>=g.start_ms&&f.start_ms<=g.end_ms+1500){
+   g.text+=f.text;g.end_ms=Math.max(g.end_ms,f.end_ms);
+  }else groups.push({...f});
+ }
+ target.replaceChildren();
+ for(const g of groups.sort((a,b)=>a.start_ms-b.start_ms||a.seq-b.seq)){
+  const div=document.createElement('div');div.className='speech '+g.speaker;
+  const time=document.createElement('small');time.textContent=(g.speaker==='assistant'?'AI':'Volající')+' · '+clock(g.start_ms)+'–'+clock(g.end_ms);
+  const text=document.createElement('span');text.textContent=g.text;
+  div.append(time,text);target.append(div);
+ }
+}
+async function fetchTranscript(sid,valid){
+ let fragments=[],after=0,page;
+ do{
+  page=await req('/history/'+encodeURIComponent(sid)+'?after='+after);
+  if(!valid())return null;
+  fragments.push(...page.fragments);
+  if(page.fragments.length)after=page.fragments[page.fragments.length-1].seq;
+ }while(page.has_more);
+ return {call:page.call,fragments};
+}
+async function loadLive(s){
+ if(!s.recorded){
+  liveSid=null;liveEpoch++;$('liveTranscript').replaceChildren();
+  $('liveMeta').textContent=s.archive_requested?'Přepis se zatím neukládá (souhlas nebo odvolání).':'Archivace není zapnutá.';
+  return;
+ }
+ if(liveSid!==s.session_id){liveSid=s.session_id;liveEpoch++;$('liveTranscript').replaceChildren()}
+ if(liveLoading)return;
+ liveLoading=true;
+ const epoch=liveEpoch;
+ try{
+  const result=await fetchTranscript(liveSid,()=>ready&&epoch===liveEpoch);
+  if(!result)return;
+  $('liveMeta').textContent=(result.call.phone||'WebRTC / bez čísla')+' · '+dateTime(result.call.started_at)+(result.call.warning?' · '+result.call.warning:'');
+  const target=$('liveTranscript');
+  const bottom=target.scrollHeight-target.scrollTop-target.clientHeight<50;
+  renderTranscript(target,result.fragments);if(bottom)target.scrollTop=target.scrollHeight;
+ }catch(e){if(epoch===liveEpoch&&ready)$('liveMeta').textContent='Přepis: '+e.message}
+ finally{liveLoading=false}
+}
+function switchTab(history){
+ $('currentPane').hidden=history;$('historyPane').hidden=!history;
+ if(history)loadHistory(0);
+}
+async function loadHistory(offset){
+ if(!ready)return;
+ const epoch=++historyEpoch;
+ try{
+  const result=await req('/history?phone='+encodeURIComponent($('phoneFilter').value)+'&offset='+offset);
+  if(epoch!==historyEpoch||!ready)return;
+  historyOffset=offset;$('historyError').textContent='';$('historyList').replaceChildren();
+  $('older').disabled=!result.has_more;$('newer').disabled=offset===0;
+  if(!result.calls.length)$('historyList').textContent='Žádné archivované hovory.';
+  for(const c of result.calls){
+   const b=document.createElement('button');b.className='history-row';
+   b.textContent=dateTime(c.started_at)+' · '+(c.phone||'WebRTC / bez čísla')+' · '+c.status+' · '+c.fragment_count+' fragmentů';
+   b.onclick=()=>loadDetail(c.id);$('historyList').append(b);
+  }
+ }catch(e){if(epoch===historyEpoch&&ready)$('historyError').textContent=e.message}
+}
+async function loadDetail(sid){
+ if(!ready)return;
+ const epoch=++detailEpoch;detailSid=sid;$('detailPane').hidden=false;$('historyTranscript').replaceChildren();$('deleteTranscript').disabled=true;
+ try{
+  const result=await fetchTranscript(sid,()=>ready&&epoch===detailEpoch);
+  if(!result)return;
+  $('detailTitle').textContent=(result.call.phone||'WebRTC / bez čísla')+' · '+dateTime(result.call.started_at);
+  $('detailWarning').textContent=(result.call.warning||'')+(!result.call.ended_at?' Hovor ještě probíhá.':'');
+  $('deleteTranscript').disabled=!result.call.ended_at;
+  renderTranscript($('historyTranscript'),result.fragments);
+ }catch(e){if(epoch===detailEpoch&&ready)$('historyError').textContent=e.message}
+}
+$('tabCurrent').onclick=()=>switchTab(false);
+$('tabHistory').onclick=()=>switchTab(true);
+$('searchHistory').onclick=()=>loadHistory(0);
+$('phoneFilter').onkeydown=e=>{if(e.key==='Enter')loadHistory(0)};
+$('older').onclick=()=>loadHistory(historyOffset+50);
+$('newer').onclick=()=>loadHistory(Math.max(0,historyOffset-50));
+$('deleteTranscript').onclick=async()=>{
+ if(!detailSid||!ready||!confirm('Smazat tento přepis?'))return;
+ const sid=detailSid;
+ try{await req('/history/'+encodeURIComponent(sid)+'/delete',{},'POST');
+  detailEpoch++;detailSid=null;$('detailPane').hidden=true;$('historyTranscript').replaceChildren();
+  if(liveSid===sid){liveEpoch++;liveSid=null;$('liveTranscript').replaceChildren();$('liveMeta').textContent='Přepis smazán.'}
+  loadHistory(historyOffset);
+ }catch(e){$('historyError').textContent=e.message}
+};
+function clearTranscripts(){
+ liveSid=null;liveEpoch++;historyEpoch++;detailEpoch++;detailSid=null;
+ for(const id of ['liveTranscript','liveMeta','historyList','historyTranscript','detailTitle','detailWarning','historyError'])$(id).replaceChildren();
+ $('phoneFilter').value='';$('detailPane').hidden=true;switchTab(false);
+}
 function render(s){
+ loadLive(s);
  $('status').textContent=s.mode+' / '+s.connection;
  $('stage').textContent=s.stage+' | '+s.answered+' / 3'+(s.score===null?'':' | skóre '+s.score);
  $('question').textContent=s.question||'';$('decision').textContent='Pokusy: '+s.attempts+' | Nápověda: '+(s.hinted?'ano':'ne')+(s.last_decision?' | Decisions: '+s.last_decision.choice+' ('+(s.last_decision.confidence===null?'—':Math.round(s.last_decision.confidence*100)+' %')+')':'');$('log').textContent=s.log.join('\n');$('usage').textContent=s.usage?JSON.stringify(s.usage,null,2):'';
@@ -65,15 +171,16 @@ async function login(saved){
  $('mode').options[1].disabled=!c.sip_enabled;ready=true;$('inbound').textContent='Příchozí hovory jsou vypnuté.';$('status').textContent='Připraveno';
  const a=await req('/active');const call=a.calls.find(x=>!terminal.has(x.connection));
  if(call){token=call.token;render(call);poll()}
- }catch(e){ready=false;auth='';try{localStorage.removeItem('voicebot.operatorToken')}catch{}$('error').textContent=e.message}finally{busy=false;buttons()}
+ }catch(e){ready=false;auth='';clearTranscripts();try{localStorage.removeItem('voicebot.operatorToken')}catch{}$('error').textContent=e.message}finally{busy=false;buttons()}
 }
 $('login').onclick=()=>login();
-$('logout').onclick=()=>{try{localStorage.removeItem('voicebot.operatorToken')}catch{}auth='';ready=false;$('auth').value='';$('model').textContent='';$('status').textContent='Nepřihlášeno';buttons()};
+$('logout').onclick=()=>{try{localStorage.removeItem('voicebot.operatorToken')}catch{}auth='';ready=false;clearTranscripts();$('auth').value='';$('model').textContent='';$('status').textContent='Nepřihlášeno';buttons()};
 try{const saved=localStorage.getItem('voicebot.operatorToken');if(saved)login(saved)}catch{}
 $('start').onclick=async()=>{
  busy=true;buttons();$('error').textContent='';$('log').textContent='';$('usage').textContent='';$('status').textContent='Připojuji…';
  try{
- const mode=$('mode').value;let data={mode};
+ const mode=$('mode').value;let data={mode,archive_transcript:$('archiveOptIn').checked};
+ clearTranscripts();
  if(mode==='sip'){
   if(!$('consent').checked)throw Error('Potvrďte souhlas volaného');
   data.destination=$('destination').value.trim();

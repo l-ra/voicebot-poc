@@ -25,3 +25,10 @@ ingress:
   certManager:
     enabled: true
     clusterIssuer: letsencrypt-prod
+
+# Single-writer persistent filesystem for the consented transcript archive.
+persistence:
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  size: 1Gi

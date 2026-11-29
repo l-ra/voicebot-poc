@@ -16,5 +16,6 @@
   "diagnostic_models_probe": false,
   "diagnostic_body_preview": false,
   "decision_model": "gpt-6-luna",
-  "decision_min_confidence": 0.8
+  "decision_min_confidence": 0.8,
+  "transcript_retention_days": 30
 }

@@ -13,6 +13,7 @@ import uuid
 from pathlib import Path
 from aiohttp import web, ClientSession, ClientTimeout, WSMsgType
 from quiz import Quiz, PROMPT
+from transcripts import Archive, ROLES, now
 from settings import load, transport, openai_endpoints
 from audit import configure, emit, failure, api_response, error_fields, clean, safe_url, response_headers
 
@@ -20,8 +21,8 @@ ROOT=Path(__file__).resolve().parent
 def eid(): return 'evt_'+uuid.uuid4().hex
 
 class Call:
-    def __init__(self, sid, mode, app, quiz=None):
-        self.sid=sid; self.mode=mode; self.app=app
+    def __init__(self, sid, mode, app, quiz=None, phone=None):
+        self.sid=sid; self.mode=mode; self.app=app; self.phone=phone; self.started_at=now(); self.recorded=False
         self.quiz=quiz if quiz is not None else Quiz(); self.ws=None; self.task=None; self.jobs=set()
         self.lock=asyncio.Lock(); self.close_lock=asyncio.Lock()
         self.seen=set(); self.delegations={}; self.processed=set(); self.pending={}; self.decision_offset=-1; self.ready_for_decision=True
@@ -30,7 +31,10 @@ class Call:
         self.ended=False
         emit('call.created',session_id=sid,mode=mode)
     def state(self):
-        return dict(self.quiz.snapshot(), connection=self.status, mode=self.mode, error=self.error, usage=self.usage)
+        return dict(self.quiz.snapshot(), connection=self.status, mode=self.mode, error=self.error, usage=self.usage, session_id=self.sid, archive_requested=self.quiz.archive, recorded=self.recorded)
+    def archive_status(self,warning=None):
+        if self.recorded:
+            self.app['archive'].status(self.sid,self.status,warning)
     async def send(self, typ, **fields):
         if not self.ws or self.ws.closed: raise ConnectionError('Sideband closed')
         emit('sideband.send','DEBUG',session_id=self.sid,event_type=typ)
@@ -51,7 +55,11 @@ class Call:
         eventid=e.get('event_id'); typ=e.get('type')
         if eventid and eventid in self.seen: return
         if eventid: self.seen.add(eventid)
-        if typ in ('session.input_transcript.delta','session.output_transcript.delta','session.input_audio.delta','session.output_audio.delta'):
+        if typ in ROLES:
+            if self.recorded and not self.app['archive'].add(self.sid,e):
+                self.archive_status('Neplatný fragment; přepis může být neúplný.')
+            return
+        if typ in ('session.input_audio.delta','session.output_audio.delta'):
             return
         emit('sideband.event','DEBUG',session_id=self.sid,event_type=clean(typ,self.app['cfg']))
         pending=self.pending.get(e.get('client_event_id') or (e.get('error') or {}).get('client_event_id'))
@@ -82,6 +90,7 @@ class Call:
         if typ=='transport.failed':
             emit('sip.transport_failed','ERROR',session_id=self.sid,**error_fields(e,self.app['cfg']))
         if previous!=self.status:
+            self.archive_status()
             emit('call.transition',session_id=self.sid,mode=self.mode,previous=previous,status=self.status)
     async def decide(self,d,decision):
         async with self.lock:
@@ -107,6 +116,14 @@ class Call:
                         probabilities[v]=p
                 self.quiz.last_decision=dict(choice=accepted,confidence=confidence if valid else None,probabilities=probabilities)
                 emit('decision.classified',session_id=self.sid,delegation_id=d,stage=self.quiz.stage,classification=accepted,confidence=confidence if valid else None,probabilities=probabilities)
+                if self.quiz.archive and self.quiz.stage=='consent' and accepted=='yes' and not self.recorded:
+                    self.app['archive'].begin(self.sid,self.mode,self.phone,self.app['cfg']['model'],self.started_at,meta[1],self.status)
+                    self.recorded=True
+                    emit('archive.consent_confirmed',session_id=self.sid)
+                if accepted=='withdraw_archive' and self.recorded:
+                    self.recorded=False
+                    self.app['archive'].delete(self.sid,withdraw=True)
+                    emit('archive.consent_withdrawn',session_id=self.sid)
                 message=self.quiz.advance(accepted)
                 if self.quiz.stage!='finished':
                     await self.confirmed('session.update','session.updated',session={'delegation':self.quiz.delegation(self.app['cfg'].get('decision_model','gpt-6-luna'))})
@@ -134,7 +151,9 @@ class Call:
             self.error='Sideband: '+type(exc).__name__
             failure('sideband.reader_failed',exc,session_id=self.sid)
         finally:
-            if not self.ended and self.status!='closing': self.status='disconnected'
+            if not self.ended and self.status!='closing':
+                self.status='disconnected'
+                with contextlib.suppress(Exception): self.archive_status('Sideband skončil před ukončením; přepis může být neúplný.')
             emit('sideband.closed',session_id=self.sid,status=self.status,close_code=self.ws.close_code)
     async def close(self):
         async with self.close_lock:
@@ -161,6 +180,7 @@ class Call:
             if self.task and not self.task.done():
                 self.task.cancel(); await asyncio.gather(self.task,return_exceptions=True)
             if self.status not in ('closed','failed'): self.status='closed'
+            self.archive_status()
             emit('call.ended',session_id=self.sid,status=self.status,duration_seconds=round(time.monotonic()-self.created,2))
 
 @web.middleware
@@ -191,6 +211,10 @@ def session_payload(cfg, t, quiz=None):
     session=dict(model=cfg['model'],instructions=PROMPT,audio={'output':{'voice':cfg['voice']}},
         delegation=quiz.delegation(cfg.get('decision_model','gpt-6-luna')),
         input=[{'type':'message','role':'developer','content':[{'type':'input_text','text':greeting}]}])
+    if quiz.archive:
+        days=cfg.get('transcript_retention_days',30)
+        session['instructions'] += f' Před soutěží vysvětli, že pro prohlížení operátorem se po výslovném souhlasu ukládá textový přepis obou stran na {days} dní, bez zvukové nahrávky. Vyžádej výslovný souhlas se soutěží i uložením přepisu. Při odmítnutí nebo odvolání souhlasu deleguj a ukonči hovor. Nezačínej soutěž bez obou souhlasů.'
+        session['input'][0]['content'][0]['text']='Pozdrav, představ se jako AI, vysvětli ukládání textového přepisu a vyžádej oba výslovné souhlasy.'
     if t['type']=='webrtc':
         session['client']={'data_channel':{'allowed_client_events':[], 'allowed_server_events':[{'type':'session.started'},{'type':'session.closed'},{'type':'error'}]}}
     return {'session':session,'transport':t}
@@ -303,14 +327,14 @@ async def start(req):
             emit('session.busy','WARNING',mode=t['type'])
             raise web.HTTPConflict(text='An active call already exists; stop it first')
         req.app['calls'].clear()
-        http=req.app['http']; cfg=req.app['cfg']; call=None; quiz=Quiz()
+        http=req.app['http']; cfg=req.app['cfg']; call=None; quiz=Quiz(archive=data.get('archive_transcript') is True)
         try:
             emit('openai.http.request',operation='create_session',api_url=req.app['api_url'],mode=t['type'],model=cfg['model'])
             async with http.post(req.app['api_url'],headers=req.app['auth'],allow_redirects=False,json=session_payload(cfg,t,quiz)) as r:
                 await api_response('create_session',r,cfg,mode=t['type'])
                 if r.status>=300: raise web.HTTPBadGateway(text=f'OpenAI HTTP {r.status}')
                 body=await r.json()
-            sid=body['session']['id']; call=Call(sid,t['type'],req.app,quiz)
+            sid=body['session']['id']; call=Call(sid,t['type'],req.app,quiz,phone=t.get('destination'))
             token=secrets.token_urlsafe(24); req.app['calls'][token]=call
             emit('sideband.attach',session_id=sid)
             call.ws=await http.ws_connect(f"{req.app['ws_url']}/{sid}/attach",headers=req.app['auth'],heartbeat=20,max_msg_size=4*1024*1024)
@@ -333,15 +357,40 @@ async def stop(req):
         c=get_call(req); emit('operator.hangup',session_id=c.sid); await c.close(); return web.json_response(c.state())
 async def active(req):
     return web.json_response({'calls':[dict(token=t,**c.state()) for t,c in req.app['calls'].items()]})
+def pagination(req,key):
+    try:
+        n=int(req.query.get(key,'0'))
+        if not 0<=n<=2**53-1: raise ValueError()
+        return n
+    except ValueError: raise web.HTTPBadRequest(text='Invalid pagination') from None
+async def history(req):
+    phone=req.query.get('phone','')
+    if len(phone)>64: raise web.HTTPBadRequest(text='Invalid filter')
+    return web.json_response(req.app['archive'].list(phone,pagination(req,'offset')))
+async def transcript(req):
+    result=req.app['archive'].detail(req.match_info['sid'],pagination(req,'after'))
+    if result is None: raise web.HTTPNotFound()
+    return web.json_response(result)
+async def delete_transcript(req):
+    sid=req.match_info['sid']
+    if any(c.sid==sid and not c.ended for c in req.app['calls'].values()):
+        raise web.HTTPConflict(text='Call is active')
+    if not req.app['archive'].delete(sid): raise web.HTTPConflict(text='Transcript missing or active')
+    return web.json_response({'ok':True})
 async def lifecycle(app):
     cfg=app['cfg']
+    app['archive']=Archive(cfg.get('transcript_db',':memory:'),cfg.get('transcript_retention_days',30))
     emit('service.started',openai_region=cfg.get('openai_region','global'),api_url=app['api_url'],ws_url=app['ws_url'],version=os.getenv('APP_VERSION','local'),model=cfg['model'],sip_outbound=bool(cfg.get('sip')),sip_inbound=False,decision_model=cfg.get('decision_model','gpt-6-luna'),log_level=cfg.get('log_level','INFO'),max_call_seconds=cfg['max_call_seconds'])
     app['http']=ClientSession(timeout=ClientTimeout(total=35))
     app['calls']={}; app['start_lock']=asyncio.Lock()
     app['inbound_seen']={}; app['inbound_jobs']=set()
     async def reap():
+        next_prune=time.monotonic()+3600
         while True:
             await asyncio.sleep(2)
+            if time.monotonic()>=next_prune:
+                app['archive'].prune()
+                next_prune=time.monotonic()+3600
             for c in list(app['calls'].values()):
                 now=time.monotonic()
                 # Allow time for the spoken farewell; not a playback-complete signal.
@@ -361,6 +410,7 @@ async def lifecycle(app):
         await asyncio.gather(*list(app['inbound_jobs']),return_exceptions=True)
     for c in app['calls'].values(): await c.close()
     await app['http'].close()
+    app['archive'].close()
     emit('service.stopped')
 
 def create_app(cfg):
@@ -369,7 +419,7 @@ def create_app(cfg):
     app['cfg']=cfg; app['auth']={'Authorization':'Bearer '+cfg['openai_api_key']}
     app.cleanup_ctx.append(lifecycle)
     app.add_routes([web.get('/',index),web.get('/healthz',health),web.get('/config',config),
-        web.post('/webhooks/openai',webhook),web.post('/session',start),web.get('/active',active),web.get('/state/{token}',status),web.post('/stop/{token}',stop)])
+        web.post('/webhooks/openai',webhook),web.post('/session',start),web.get('/active',active),web.get('/state/{token}',status),web.post('/stop/{token}',stop),web.get('/history',history),web.get('/history/{sid}',transcript),web.post('/history/{sid}/delete',delete_transcript)])
     return app
 if __name__=='__main__':
     configure()
